@@ -210,6 +210,24 @@ const allowedUrlPatterns = [
   /^https?:\/\/appleid\.apple\.com(?:\/|$)/
 ];
 
+// User-Agent spoofing for login/OAuth flows.
+// Electron's default UA includes "Electron" which many auth providers reject.
+const uaPlatform = process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7'
+  : process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
+  : 'X11; Linux x86_64';
+const chromeUA = `Mozilla/5.0 (${uaPlatform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome || '131.0.0.0'} Safari/537.36`;
+// Google also fingerprints Chromium embeds via UA Client Hints (Sec-CH-UA),
+// which a Chrome UA string can't hide. Present as Firefox on accounts.google.com —
+// Firefox has no client-hints path, so the "browser not secure" check is skipped.
+const firefoxPlatform = process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10.15'
+  : process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
+  : 'X11; Linux x86_64';
+const firefoxUA = `Mozilla/5.0 (${firefoxPlatform}; rv:133.0) Gecko/20100101 Firefox/133.0`;
+const isGoogleAuthUrl = (url) => /^https?:\/\/accounts\.google\.com/i.test(url);
+
+// Fallback UA for windows not tied to the grok session (e.g. OAuth popups before session UA applies)
+app.userAgentFallback = chromeUA;
+
 // Enforce single instance
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -353,13 +371,20 @@ function createWindow() {
       }
 
       // Override User-Agent to match a real Chrome browser so login/OAuth flows work.
-      // Electron's default UA includes "Electron" which many auth providers reject.
-      const chromeVersion = process.versions.chrome || '131.0.0.0';
-      const platform = process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7'
-        : process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
-        : 'X11; Linux x86_64';
-      const chromeUA = `Mozilla/5.0 (${platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeVersion} Safari/537.36`;
       grokSession.setUserAgent(chromeUA);
+
+      // On Google auth requests, send a Firefox UA and strip UA Client Hints headers
+      // so Google's embedded-browser detection ("browser not secure") doesn't trigger.
+      grokSession.webRequest.onBeforeSendHeaders((details, callback) => {
+        const requestHeaders = { ...details.requestHeaders };
+        if (isGoogleAuthUrl(details.url)) {
+          requestHeaders['User-Agent'] = firefoxUA;
+          Object.keys(requestHeaders).forEach((key) => {
+            if (/^sec-ch-ua/i.test(key)) delete requestHeaders[key];
+          });
+        }
+        callback({ requestHeaders });
+      });
     }
   } catch (_) {}
 
@@ -487,13 +512,15 @@ function setupUrlHandling() {
     });
 
     // Manage OAuth popup lifecycle — close when auth redirects back to grok.com
-    contents.on('did-create-window', (popup) => {
+    contents.on('did-create-window', (popup, details) => {
+      // Keep navigator.userAgent consistent with the Firefox request headers on Google auth
+      if (details && isGoogleAuthUrl(details.url)) {
+        popup.webContents.setUserAgent(firefoxUA);
+      }
+      // Close only after the grok.com callback has committed (did-navigate).
+      // Closing earlier (e.g. on will-redirect) cancels the callback request
+      // and the session cookie never gets set.
       popup.webContents.on('did-navigate', (_e, navUrl) => {
-        if (/^https?:\/\/grok\.com/i.test(navUrl)) {
-          popup.close();
-        }
-      });
-      popup.webContents.on('will-redirect', (_e, navUrl) => {
         if (/^https?:\/\/grok\.com/i.test(navUrl)) {
           popup.close();
         }
